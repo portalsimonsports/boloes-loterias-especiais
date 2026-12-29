@@ -1,0 +1,88 @@
+name: PSS Pages economico - diario se houver alteracao
+
+on:
+  schedule:
+    # 06:30 em Sao Paulo (UTC-3). Sem gatilho em cada push da main.
+    - cron: '30 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pss-pages-economico
+  cancel-in-progress: false
+
+jobs:
+  atualizar:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      pages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PAGES_BRANCH: pages-pausado
+    steps:
+      - name: Validar origem de publicacao existente
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pages" > "$RUNNER_TEMP/pss-pages.json"
+          jq -e --arg branch "$PAGES_BRANCH" '.build_type == "legacy" and .source.branch == $branch and .source.path == "/"' "$RUNNER_TEMP/pss-pages.json" > /dev/null
+
+      - name: Ler versao atual dos dados e do site
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: source
+
+      - name: Ler copia publicada
+        uses: actions/checkout@v4
+        with:
+          ref: pages-pausado
+          path: published
+
+      - name: Comparar conteudo e gerar bootstrap atualizado
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 source/scripts/prepare_daily_pages.py source published >> "$GITHUB_OUTPUT"
+
+      - name: Atualizar snapshot somente quando houver mudanca real
+        if: steps.prepare.outputs.changed == 'true'
+        working-directory: published
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- index.html assets api dados-publicos.json
+          git commit -m 'Pages: atualizacao diaria economica [skip ci]'
+          git push origin "HEAD:$PAGES_BRANCH"
+
+      - name: Solicitar publicacao apenas se a versao ainda nao estiver publicada
+        working-directory: published
+        shell: bash
+        run: |
+          set -euo pipefail
+          snapshot=$(git rev-parse HEAD)
+          gh api "repos/$GITHUB_REPOSITORY/pages/builds?per_page=5" > "$RUNNER_TEMP/pss-builds.json"
+          state=$(jq -r --arg sha "$snapshot" '[.[] | select(.commit == $sha)][0].status // "missing"' "$RUNNER_TEMP/pss-builds.json")
+          case "$state" in
+            built)
+              echo 'Sem mudanca real; nenhuma nova publicacao.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            queued|building)
+              echo 'A versao atual ja possui uma publicacao em andamento.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              # Commits feitos com GITHUB_TOKEN nao iniciam Pages automaticamente.
+              # A API solicita explicitamente uma unica build da origem configurada.
+              gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" > "$RUNNER_TEMP/pss-build-request.json"
+              jq -e '.status == "queued" or .status == "building" or .status == "built"' "$RUNNER_TEMP/pss-build-request.json" > /dev/null
+              echo 'Publicacao solicitada para a versao diaria. Consulte pages build and deployment para o resultado.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
